@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
+from uuid import uuid4, UUID
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
@@ -129,6 +129,30 @@ class ConnectionManager:
             for connection in stale_connections:
                 self.disconnect(connection)
 
+    async def relay_ack(self, sender: WebSocket, event: dict) -> None:
+        if set(event)!={"type","messege_id"} or event.get("type")!="ack":
+            await sender.send_json({"type":"error","text":"Некорректное подтверждение"})
+            return
+        try:
+            message_id=str(UUID(event["message_id"]))
+        except (ValueError, TypeError, AttributeError):
+            await sender.send_json({"type":"error","text":"Некорректный ID подтверждения"})
+            return
+        async with self.lock:
+            sender_info=self.connection_info.get(sender)
+            peers=[peer for peer in self.active_connection if peer is not sender]
+            if sender_info is None or len(peers)!=1:
+                return
+            recipient=peers[0]
+            if not await asyncio.to_thread(
+                database.message_belong_to,
+                message_id=message_id,
+                sender_id=self.connection_info[recipient]["client_id"],
+                recipient_id=sender_info["client_id"]
+            ):
+                await sender.send_json({"type":"error","text":"Пщдтверждение не соответствует сообщению"})
+                return
+            await recipient.send_json({"type": "ack", "message_id": message_id})
 
 manager = ConnectionManager()
 
@@ -164,6 +188,8 @@ async def chat_websocket(
                     if isinstance(public_key, str) and 1 <= len(public_key) <= 2048:
                         await manager.relay_public_key(websocket, public_key)
                     continue
+                if event.get("type")=="ack":
+                    await manager.relay_ack(websocket, event)
                 if event.get("type") != "message":
                     continue
                 text = event.get("text", "")
