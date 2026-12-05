@@ -132,6 +132,13 @@ button { color: inherit; }
 .message-author { display: block; margin-bottom: 5px; color: #925769; font-size: 13px; font-weight: 600; }
 .message-outgoing { align-self: flex-end; border-top-right-radius: 5px; color: #fff; background: var(--night-sky); }
 .message-outgoing time { color: rgba(255,255,255,.82); }
+.message-status { position: absolute; left: 14px; bottom: 6px; padding: 0; border: 0; color: rgba(255,255,255,.82); background: transparent; font-size: 12px; }
+.message-status:disabled { color: rgba(255,255,255,.82); cursor: default; }
+.message-status:not(:disabled) { cursor: pointer; text-decoration: underline; }
+.message-status[data-status="delivered"] { color: #bfe3d4; }
+.message-status[data-status="failed"] { color: #f2b3bc; }
+.message-error p { font-style: italic; color: #bd5261; }
+.system-message { align-self: center; margin: 0; color: var(--muted); font-size: 13px; text-align: center; }
 .demo-notice { display: flex; align-items: center; gap: 8px; margin: 0 29px 12px; padding: 10px 12px; border: 1px solid rgba(185, 131, 145, 0.2); border-radius: 10px; color: #8f5263; background: #fcfcf9; font-size: 13px; }
 .demo-notice > span:first-child { color: #8f5263; font-size: 17px; }
 .composer { display: flex; align-items: center; gap: 10px; margin: 0 22px 21px; padding: 8px 8px 8px 15px; border: 1px solid #e9ebf2; border-radius: 14px; box-shadow: 0 4px 14px rgba(42, 42, 85, .04); transition: 0.2s; }
