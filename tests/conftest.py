@@ -7,3 +7,4 @@ def sqlite_db(tmp_path):
     database.initialize_database()
     yield
     database.close_engine()
+    

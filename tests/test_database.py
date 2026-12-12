@@ -61,6 +61,3 @@ def test_expired_messages_are_purged():
 
     assert database.purge_expired(max_age=timedelta(seconds=-1)) == 1
     assert database.get_message(message_id=MESSAGE_ID) is None
-
-
-
