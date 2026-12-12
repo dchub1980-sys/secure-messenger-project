@@ -1,73 +1,83 @@
 import asyncio
 import re
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import database
+from .auth import is_valid_user_id
 
-MAX_CONNECTIONS = 2
+MAX_MEMBERS = 20
 MAX_CIPHERTEXT_LENGTH = 8192
 
-CLIENT_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 BASE64_PATTERN = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 IV_BASE64_LENGTH = 16  # 12 байт nonce для AES-GCM в base64
 
-CLOSE_CHAT_FULL = 1008
 CLOSE_REPLACED = 4000
-
-
-def normalize_client_id(value: str | None) -> str:
-    """Принимает идентификатор клиента или выдает новый, если он некорректен."""
-    if value and CLIENT_ID_PATTERN.fullmatch(value):
-        return value
-    return uuid4().hex
+CLOSE_UNAUTHORIZED = 4401
 
 
 def parse_message_event(event: dict) -> dict | None:
-    """Проверяет форму зашифрованного сообщения. Расшифровать его сервер не может."""
-    if set(event) != {"type", "message_id", "recipient_id", "iv", "ciphertext"}:
-        return None
-    message_id = event["message_id"]
-    recipient_id = event["recipient_id"]
-    iv = event["iv"]
-    ciphertext = event["ciphertext"]
-    if not all(isinstance(value, str) for value in (message_id, recipient_id, iv, ciphertext)):
+    """Проверяет форму зашифрованного сообщения. Расшифровать его сервер не может.
+
+    Событие содержит по одной зашифрованной копии на каждого участника чата.
+    """
+    if set(event) != {"type", "chat_id", "message_id", "envelopes"}:
         return None
     try:
-        message_id = str(UUID(message_id))
-    except ValueError:
+        chat_id = str(UUID(event["chat_id"]))
+        message_id = str(UUID(event["message_id"]))
+    except (ValueError, TypeError, AttributeError):
         return None
-    if not CLIENT_ID_PATTERN.fullmatch(recipient_id):
+
+    raw_envelopes = event["envelopes"]
+    if not isinstance(raw_envelopes, list) or not 1 <= len(raw_envelopes) <= MAX_MEMBERS:
         return None
-    if len(iv) != IV_BASE64_LENGTH or not BASE64_PATTERN.fullmatch(iv):
-        return None
-    if not 1 <= len(ciphertext) <= MAX_CIPHERTEXT_LENGTH or not BASE64_PATTERN.fullmatch(ciphertext):
-        return None
+
+    envelopes = []
+    seen_recipients = set()
+    for raw in raw_envelopes:
+        if not isinstance(raw, dict) or set(raw) != {"recipient_id", "iv", "ciphertext"}:
+            return None
+        recipient_id, iv, ciphertext = raw["recipient_id"], raw["iv"], raw["ciphertext"]
+        if not all(isinstance(value, str) for value in (recipient_id, iv, ciphertext)):
+            return None
+        if not is_valid_user_id(recipient_id) or recipient_id in seen_recipients:
+            return None
+        if len(iv) != IV_BASE64_LENGTH or not BASE64_PATTERN.fullmatch(iv):
+            return None
+        if not 1 <= len(ciphertext) <= MAX_CIPHERTEXT_LENGTH or not BASE64_PATTERN.fullmatch(ciphertext):
+            return None
+        seen_recipients.add(recipient_id)
+        envelopes.append({"recipient_id": recipient_id, "iv": iv, "ciphertext": ciphertext})
+
+    return {"chat_id": chat_id, "message_id": message_id, "envelopes": envelopes}
+
+
+def message_event(item: dict) -> dict:
     return {
-        "message_id": message_id,
-        "recipient_id": recipient_id,
-        "iv": iv,
-        "ciphertext": ciphertext,
+        "type": "message",
+        "chat_id": item["chat_id"],
+        "message_id": item["message_id"],
+        "sender_id": item["sender_id"],
+        "iv": item["iv"],
+        "ciphertext": item["ciphertext"],
+        "timestamp": item["created_at"].isoformat(),
+        "delivered": item["delivered"],
     }
 
 
 class ConnectionManager:
-    """Хранит подключения чата в памяти одного процесса.
+    """Хранит WebSocket-подключения вошедших пользователей (по одному на пользователя).
 
     Сообщения проходят через сервер только в зашифрованном виде. Пока получатель не
     отправил подтверждение, сообщение остается в базе и выдается при его возвращении.
     """
 
     def __init__(self) -> None:
-        self.active_connections: list[WebSocket] = []
-        self.connection_info: dict[WebSocket, dict[str, str]] = {}
-        self.public_keys: dict[WebSocket, str] = {}
-        self._departed: dict[WebSocket, dict[str, str]] = {}
+        self.connections: dict[str, WebSocket] = {}
         self.lock = asyncio.Lock()
-
-    # --- служебные методы -------------------------------------------------
 
     @staticmethod
     async def _send(connection: WebSocket, event: dict) -> bool:
@@ -78,166 +88,34 @@ class ConnectionManager:
             return False
         return True
 
-    async def _send_or_drop(self, connection: WebSocket, event: dict) -> None:
-        if not await self._send(connection, event):
-            self.disconnect(connection)
+    async def send_event(self, websocket: WebSocket, event: dict) -> bool:
+        return await self._send(websocket, event)
 
-    def _find(self, client_id: str) -> WebSocket | None:
-        for connection, info in self.connection_info.items():
-            if info["client_id"] == client_id:
-                return connection
-        return None
+    async def _send_to_user(self, user_id: str, event: dict) -> None:
+        connection = self.connections.get(user_id)
+        if connection is not None and not await self._send(connection, event):
+            self.unregister(user_id, connection)
 
-    def _peers_of(self, websocket: WebSocket) -> list[WebSocket]:
-        return [
-            connection
-            for connection in self.active_connections
-            if connection is not websocket and connection in self.connection_info
-        ]
+    def is_online(self, user_id: str) -> bool:
+        return user_id in self.connections
 
-    def _drop(self, stale_connections: list[WebSocket]) -> None:
-        for connection in stale_connections:
-            self.disconnect(connection)
-
-    @staticmethod
-    def _message_event(item: dict, username: str | None) -> dict:
-        return {
-            "type": "message",
-            "message_id": item["message_id"],
-            "sender_id": item["sender_id"],
-            "recipient_id": item["recipient_id"],
-            "username": username,
-            "iv": item["iv"],
-            "ciphertext": item["ciphertext"],
-            "timestamp": item["created_at"].isoformat(),
-        }
-
-    # --- подключение и отключение ----------------------------------------
-
-    async def connect(self, websocket: WebSocket, username: str, client_id: str) -> bool:
+    
+    async def register(self, user_id: str, websocket: WebSocket) -> None:
+        """Запоминает подключение. Старое соединение этого пользователя закрывается:
+        оно могло «зависнуть» после обрыва сети, пока клиент уже переподключился."""
         async with self.lock:
-            await websocket.accept()
-
-            # Клиент переподключился, а сервер еще считает старое соединение живым.
-            replaced = self._find(client_id)
-            if replaced is not None:
-                self.disconnect(replaced)
-
-            if len(self.active_connections) >= MAX_CONNECTIONS:
-                await websocket.close(code=CLOSE_CHAT_FULL, reason="Чат уже занят")
-                return False
-
-            self.active_connections.append(websocket)
-            self.connection_info[websocket] = {
-                "username": username,
-                "client_id": client_id,
-            }
-
-            if replaced is not None:
+            replaced = self.connections.get(user_id)
+            self.connections[user_id] = websocket
+            if replaced is not None and replaced is not websocket:
                 try:
                     await replaced.close(code=CLOSE_REPLACED, reason="Открыто в другом окне")
                 except (OSError, RuntimeError):
                     pass
-            return True
 
-    def disconnect(self, websocket: WebSocket) -> None:
-        info = self.connection_info.pop(websocket, None)
-        if info is not None:
-            self._departed[websocket] = info
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
-        self.public_keys.pop(websocket, None)
-
-    async def leave(self, websocket: WebSocket, username: str) -> None:
-        """Убирает участника и сообщает остальным, что он вышел."""
-        info = self.connection_info.get(websocket) or self._departed.get(websocket)
-        self.disconnect(websocket)
-        self._departed.pop(websocket, None)
-
-        # Соединение заменено новым с тем же client_id: это не уход участника.
-        if info is None or self._find(info["client_id"]) is not None:
-            return
-
-        await self.broadcast({
-            "type": "peer_left",
-            "client_id": info["client_id"],
-            "username": info["username"],
-        })
-        await self.broadcast({"type": "system", "text": f"{username} отключился"})
-
-    # --- рассылка событий -------------------------------------------------
-
-    async def announce_peer(self, websocket: WebSocket) -> None:
-        """Сообщает новому участнику и собеседнику друг о друге."""
-        async with self.lock:
-            info = self.connection_info.get(websocket)
-            if info is None:
-                return
-
-            stale_connections = []
-            for peer in self._peers_of(websocket):
-                peer_info = self.connection_info[peer]
-                if not await self._send(websocket, {
-                    "type": "peer",
-                    "client_id": peer_info["client_id"],
-                    "username": peer_info["username"],
-                }):
-                    stale_connections.append(websocket)
-                if not await self._send(peer, {
-                    "type": "peer",
-                    "client_id": info["client_id"],
-                    "username": info["username"],
-                }):
-                    stale_connections.append(peer)
-
-            self._drop(stale_connections)
-
-    async def broadcast(self, event: dict) -> None:
-        async with self.lock:
-            stale_connections = [
-                connection
-                for connection in self.active_connections
-                if not await self._send(connection, event)
-            ]
-            self._drop(stale_connections)
-
-    async def relay_public_key(self, sender: WebSocket, public_key: str) -> None:
-        """Пересылает открытые SPKI-ключи; закрытые ключи и секреты остаются в браузерах."""
-        async with self.lock:
-            sender_info = self.connection_info.get(sender)
-            if sender_info is None:
-                return
-
-            self.public_keys[sender] = public_key
-            stale_connections = []
-
-            for peer in self._peers_of(sender):
-                peer_key = self.public_keys.get(peer)
-                if not peer_key:
-                    continue
-                peer_info = self.connection_info[peer]
-                if not await self._send(sender, {
-                    "type": "public_key",
-                    "client_id": peer_info["client_id"],
-                    "username": peer_info["username"],
-                    "public_key": peer_key,
-                }):
-                    stale_connections.append(sender)
-                    break
-
-            event = {
-                "type": "public_key",
-                "client_id": sender_info["client_id"],
-                "username": sender_info["username"],
-                "public_key": public_key,
-            }
-            for peer in self._peers_of(sender):
-                if not await self._send(peer, event):
-                    stale_connections.append(peer)
-
-            self._drop(stale_connections)
-
-    # --- доставка сообщений ----------------------------------------------
+    def unregister(self, user_id: str, websocket: WebSocket) -> None:
+        # Если уже зарегистрировано новое соединение, его не трогаем.
+        if self.connections.get(user_id) is websocket:
+            del self.connections[user_id]
 
     async def purge_expired(self) -> None:
         """Удаляет сообщения с истекшим сроком хранения."""
@@ -246,109 +124,115 @@ class ConnectionManager:
         except SQLAlchemyError:
             pass
 
-    async def relay_message(self, sender: WebSocket, event: dict) -> None:
-        """Сохраняет зашифрованное сообщение и передает его получателю, если он в сети.
+    async def notify_chat(self, chat: dict, skip_user: str | None = None) -> None:
+        """Сообщает онлайн-участникам о новом чате."""
+        async with self.lock:
+            for member in chat["members"]:
+                if member["user_id"] != skip_user:
+                    await self._send_to_user(member["user_id"], {"type": "chat", "chat": chat})
 
-        Повторная отправка с тем же message_id не создает дубликата: если сообщение
-        уже доставлено, отправитель сразу получает подтверждение.
+    async def relay_message(self, user_id: str, websocket: WebSocket, event: dict) -> None:
+        """Сохраняет зашифрованные копии сообщения и передает их получателям в сети.
+
+        Повторная отправка с тем же message_id не создает дубликатов: уже доставленным
+        получателям соответствует мгновенное подтверждение отправителю.
         """
-        sender_info = self.connection_info.get(sender)
-        if sender_info is None:
+        parsed = parse_message_event(event)
+        if parsed is None:
+            await self._send(websocket, {"type": "error", "text": "Некорректное сообщение"})
             return
 
-        parsed = parse_message_event(event)
-        if parsed is None or parsed["recipient_id"] == sender_info["client_id"]:
-            await self._send(sender, {"type": "error", "text": "Некорректное сообщение"})
+        try:
+            chat = await asyncio.to_thread(database.get_chat, parsed["chat_id"])
+        except SQLAlchemyError:
+            await self._send(websocket, {"type": "error", "text": "База данных недоступна"})
+            return
+
+        members = {member["user_id"] for member in chat["members"]} if chat else set()
+        if user_id not in members:
+            await self._send(websocket, {"type": "error", "text": "Чат не найден"})
+            return
+
+        # Копии нужны всем участникам, включая отправителя (для его истории).
+        if {item["recipient_id"] for item in parsed["envelopes"]} != members:
+            await self._send(websocket, {"type": "chat", "chat": chat})
+            await self._send(websocket, {"type": "error", "text": "Состав чата изменился"})
             return
 
         try:
             stored = await asyncio.to_thread(
-                database.store_message,
+                database.store_envelopes,
                 message_id=parsed["message_id"],
-                sender_id=sender_info["client_id"],
-                recipient_id=parsed["recipient_id"],
-                iv=parsed["iv"],
-                ciphertext=parsed["ciphertext"],
+                chat_id=parsed["chat_id"],
+                sender_id=user_id,
+                envelopes=parsed["envelopes"],
             )
         except database.MessageConflict:
-            await self._send(sender, {"type": "error", "text": "Конфликт идентификатора сообщения"})
+            await self._send(websocket, {"type": "error", "text": "Конфликт идентификатора сообщения"})
             return
         except SQLAlchemyError:
             # Клиент повторит отправку, когда не получит подтверждение сервера.
-            await self._send(sender, {"type": "error", "text": "База данных недоступна"})
+            await self._send(websocket, {"type": "error", "text": "База данных недоступна"})
             return
 
         message_id = parsed["message_id"]
         async with self.lock:
-            if stored["delivered"]:
-                await self._send_or_drop(sender, {"type": "ack", "message_id": message_id})
-                return
+            await self._send_to_user(user_id, {"type": "stored", "message_id": message_id})
+            for item in stored:
+                recipient_id = item["recipient_id"]
+                if recipient_id == user_id:
+                    continue
+                if item["delivered"]:
+                    await self._send_to_user(
+                        user_id,
+                        {"type": "ack", "message_id": message_id, "user_id": recipient_id},
+                    )
+                else:
+                    await self._send_to_user(recipient_id, message_event(item))
 
-            await self._send_or_drop(sender, {"type": "stored", "message_id": message_id})
-            recipient = self._find(parsed["recipient_id"])
-            if recipient is not None:
-                await self._send_or_drop(
-                    recipient,
-                    self._message_event(
-                        {**stored, "sender_id": sender_info["client_id"]},
-                        sender_info["username"],
-                    ),
-                )
+    async def deliver_history(
+        self, user_id: str, websocket: WebSocket, full_history: bool = True,
+    ) -> None:
+        """Выдает вернувшемуся пользователю его сообщения по порядку.
 
-    async def deliver_pending(self, websocket: WebSocket) -> None:
-        """Выдает вернувшемуся получателю все недоставленные сообщения по порядку."""
-        info = self.connection_info.get(websocket)
-        if info is None:
-            return
-
+        Без full_history выдаются только недоставленные (переподключение в одной вкладке).
+        С full_history добавляются доставленные (первый вход): ключи сохранены в браузере,
+        поэтому клиент может расшифровать их снова и восстановить переписку.
+        """
         try:
-            pending = await asyncio.to_thread(
-                database.get_pending, recipient_id=info["client_id"],
+            history = await asyncio.to_thread(
+                database.get_history,
+                recipient_id=user_id,
+                only_undelivered=not full_history,
             )
         except SQLAlchemyError:
             return
 
         async with self.lock:
-            for item in pending:
-                original_sender = self._find(item["sender_id"])
-                username = self.connection_info[original_sender]["username"] if original_sender else None
-                if not await self._send(websocket, self._message_event(item, username)):
-                    self.disconnect(websocket)
+            for item in history:
+                if not await self._send(websocket, message_event(item)):
+                    self.unregister(user_id, websocket)
                     return
 
-    async def relay_ack(self, sender: WebSocket, event: dict) -> None:
-        """Отмечает сообщение доставленным и пересылает подтверждение отправителю."""
-        if set(event) != {"type", "message_id"} or event.get("type") != "ack":
-            await self._send(sender, {"type": "error", "text": "Некорректное подтверждение"})
+    async def relay_ack(self, user_id: str, event: dict) -> None:
+        """Отмечает копию доставленной и сообщает об этом отправителю."""
+        if set(event) != {"type", "message_id"}:
             return
         try:
             message_id = str(UUID(event["message_id"]))
         except (ValueError, TypeError, AttributeError):
-            await self._send(sender, {"type": "error", "text": "Некорректный ID подтверждения"})
-            return
-
-        sender_info = self.connection_info.get(sender)
-        if sender_info is None:
             return
 
         try:
-            original_sender_id = await asyncio.to_thread(
-                database.mark_delivered,
-                message_id=message_id,
-                recipient_id=sender_info["client_id"],
+            sender_id, newly_delivered = await asyncio.to_thread(
+                database.mark_delivered, message_id=message_id, recipient_id=user_id,
             )
         except SQLAlchemyError:
-            await self._send(sender, {"type": "error", "text": "База данных недоступна"})
             return
 
-        if original_sender_id is None:
-            await self._send(sender, {
-                "type": "error",
-                "text": "Подтверждение не соответствует сообщению",
-            })
-            return
-
-        async with self.lock:
-            original_sender = self._find(original_sender_id)
-            if original_sender is not None:
-                await self._send_or_drop(original_sender, {"type": "ack", "message_id": message_id})
+        if sender_id is not None and newly_delivered:
+            async with self.lock:
+                await self._send_to_user(
+                    sender_id,
+                    {"type": "ack", "message_id": message_id, "user_id": user_id},
+                )

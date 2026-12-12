@@ -5,12 +5,59 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#f5f7fb">
     <title>Мессенджер — прототип</title>
-    <link rel="stylesheet" href="/static/style.css?v=6">
-    <script src="/static/js/crypto.js?v=3" defer></script>
-    <script src="/static/js/chat.js?v=5" defer></script>
+    <link rel="stylesheet" href="/static/style.css?v=7">
+    <script src="/static/js/crypto.js?v=4" defer></script>
+    <script src="/static/js/chat.js?v=6" defer></script>
   </head>
   <body>
-    <main class="app-shell">
+    <section class="auth-screen" id="auth-screen" hidden aria-label="Вход">
+      <div class="auth-card">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">м</span>
+          <span>мессенджер</span>
+        </div>
+
+        <div class="auth-tabs" role="tablist">
+          <button type="button" role="tab" class="active" data-mode="register">Новый аккаунт</button>
+          <button type="button" role="tab" data-mode="login">Войти</button>
+        </div>
+
+        <form class="auth-form" id="register-form" autocomplete="off">
+          <label>
+            <span>Ваш случайный ID — запишите его, он нужен для входа</span>
+            <span class="id-row">
+              <input id="register-id" type="text" readonly spellcheck="false">
+              <button class="secondary-button" id="regenerate-id" type="button">Другой</button>
+            </span>
+          </label>
+          <label>
+            <span>Никнейм</span>
+            <input id="register-nickname" type="text" maxlength="32" required autocomplete="nickname">
+          </label>
+          <label>
+            <span>Пароль (от 8 символов)</span>
+            <input id="register-password" type="password" minlength="8" maxlength="128" required autocomplete="new-password">
+          </label>
+          <p class="form-error" id="register-error" role="alert"></p>
+          <button class="primary-button" type="submit">Создать аккаунт</button>
+        </form>
+
+        <form class="auth-form" id="login-form" hidden>
+          <label>
+            <span>ID</span>
+            <input id="login-id" type="text" required spellcheck="false" autocomplete="username" placeholder="XXXX-XXXX-XXXX">
+          </label>
+          <label>
+            <span>Пароль</span>
+            <input id="login-password" type="password" required autocomplete="current-password">
+          </label>
+          <p class="form-error" id="login-error" role="alert"></p>
+          <button class="primary-button" type="submit">Войти</button>
+        </form>
+      </div>
+    </section>
+
+    <main class="app-shell" id="app-shell" hidden>
       <aside class="sidebar" aria-label="Список чатов">
         <a class="brand" href="/" aria-label="Мессенджер, главная">
           <span class="brand-mark" aria-hidden="true">м</span>
@@ -19,58 +66,75 @@
 
         <div class="sidebar-heading">
           <h1>Сообщения</h1>
-          <button class="icon-button" type="button" aria-label="Создать чат" title="Создать чат">＋</button>
+          <button class="icon-button" id="new-chat-button" type="button" aria-label="Создать чат" title="Создать чат">＋</button>
         </div>
         <label class="search-box">
           <span aria-hidden="true">⌕</span>
-          <input type="search" placeholder="Поиск" aria-label="Поиск по чатам">
+          <input id="chat-search" type="search" placeholder="Поиск" aria-label="Поиск по чатам">
         </label>
 
-        <button class="chat-preview active" type="button" aria-current="page">
-          <span class="avatar avatar-blue chat-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path d="M20.5 11.5a8 8 0 0 1-8 8H7l-3.5 2 1-4.4A8 8 0 1 1 20.5 11.5Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/></svg></span>
-          <span class="chat-preview-copy">
-            <span class="chat-preview-top"><strong id="chat-preview-title">Ожидание собеседника</strong><time>10:41</time></span>
-            <span class="chat-preview-bottom"><span>Общий тестовый чат</span><span class="unread-dot" aria-label="Непрочитанное"></span></span>
-          </span>
-        </button>
+        <div class="chat-list" id="chat-list"></div>
 
         <div class="profile">
-          <span class="avatar avatar-violet" id="user-avatar" aria-hidden="true">Г</span>
-          <span><strong id="current-username">Гость</strong><small>Участник чата</small></span>
-          <button class="icon-button profile-menu" type="button" aria-label="Настройки профиля">···</button>
+          <span class="avatar avatar-violet" id="user-avatar" aria-hidden="true"></span>
+          <span class="profile-copy">
+            <strong id="current-username"></strong>
+            <button class="id-button" id="copy-id-button" type="button" title="Скопировать ID"></button>
+            <span class="emoji-line" id="own-emoji" title="Ваш ключ"></span>
+          </span>
+          <button class="icon-button profile-menu" id="logout-button" type="button" aria-label="Выйти" title="Выйти">⎋</button>
         </div>
       </aside>
 
       <section class="conversation" aria-label="Переписка">
         <header class="conversation-header">
           <div class="conversation-person">
-            <span class="avatar avatar-blue chat-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" focusable="false"><path d="M20.5 11.5a8 8 0 0 1-8 8H7l-3.5 2 1-4.4A8 8 0 1 1 20.5 11.5Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/></svg></span>
-            <div><h2 id="chat-title">Ожидание собеседника</h2><p><span class="status-dot" id="connection-dot"></span><span id="connection-status">Подключение…</span></p></div>
+            <span class="avatar avatar-blue chat-avatar" id="chat-avatar" aria-hidden="true"></span>
+            <div>
+              <h2 id="chat-title">Выберите чат</h2>
+              <p><span class="status-dot" id="connection-dot"></span><span id="connection-status">Подключение…</span></p>
+            </div>
           </div>
-
         </header>
 
-        <section class="key-panel" aria-label="Согласование ключа ECDH">
-          <div class="key-status" id="key-status" role="status">Создаём ключ ECDH P-256…</div>
-          <div class="key-fingerprints">
-            <div><strong>Ваш SHA-256 fingerprint</strong><code id="local-fingerprint">Генерируется…</code></div>
-            <div><strong>Fingerprint собеседника</strong><code id="peer-fingerprint">Ожидание публичного ключа…</code></div>
-          </div>
+        <details class="key-panel" id="key-panel" hidden>
+          <summary id="key-summary"></summary>
+          <div class="key-body" id="key-body"></div>
+        </details>
 
-        </section>
-
-        <div class="messages" id="messages" aria-live="polite" aria-label="Сообщения">
-          <div class="date-divider"><span>Сегодня</span></div>
-        </div>
+        <div class="messages" id="messages" aria-live="polite" aria-label="Сообщения"></div>
 
         <form class="composer" id="message-form">
           <label class="sr-only" for="message-input">Текст сообщения</label>
-          <input id="message-input" name="message" type="text" maxlength="1000" placeholder="Напишите сообщение…" autocomplete="off">
+          <input id="message-input" name="message" type="text" maxlength="1000" placeholder="Выберите чат слева" autocomplete="off" disabled>
           <button class="send-button" type="submit" aria-label="Отправить сообщение" disabled>
             <span>Отправить</span><span aria-hidden="true">➤</span>
           </button>
         </form>
       </section>
     </main>
+
+    <dialog class="chat-dialog" id="new-chat-dialog">
+      <form id="new-chat-form" method="dialog" autocomplete="off">
+        <h2>Новый чат</h2>
+        <div class="auth-tabs" role="tablist">
+          <button type="button" role="tab" class="active" data-kind="direct">Личный</button>
+          <button type="button" role="tab" data-kind="group">Группа</button>
+        </div>
+        <label id="group-title-field" hidden>
+          <span>Название группы</span>
+          <input id="group-title" type="text" maxlength="64">
+        </label>
+        <label>
+          <span id="members-label">ID собеседника</span>
+          <textarea id="member-ids" rows="2" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></textarea>
+        </label>
+        <p class="form-error" id="new-chat-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="secondary-button" id="new-chat-cancel" type="button">Отмена</button>
+          <button class="primary-button" type="submit">Создать</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

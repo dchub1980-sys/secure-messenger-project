@@ -2,8 +2,19 @@
   const curve = { name: "ECDH", namedCurve: "P-256" };
   const KEY_INFO_LABEL = "secure-messenger/aes-gcm/v1";
   const IV_LENGTH = 12;
+  const DB_NAME = "messenger-keys";
+  const STORE_NAME = "identities";
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf-8", { fatal: true });
+
+  // 64 значка, по 6 бит на значок; из хэша ключа берутся первые 10 (60 бит)
+  const EMOJI = [
+    "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔",
+    "🐧", "🐦", "🦆", "🦉", "🐺", "🐗", "🐴", "🦄", "🐝", "🐛", "🦋", "🐌", "🐞", "🐢", "🐍", "🐙",
+    "🦀", "🐠", "🐬", "🐳", "🦈", "🐘", "🦒", "🐪", "🍎", "🍌", "🍇", "🍓", "🍒", "🍑", "🍍", "🥝",
+    "🍅", "🥕", "🌽", "🍄", "🌵", "🌲", "🌻", "🌹", "🔥", "🌙", "🍀", "🎈", "🎁", "🔑", "🔔", "⚽",
+  ];
+  const EMOJI_COUNT = 10;
 
   function toBase64(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -17,137 +28,171 @@
     return Uint8Array.from(binary, (character) => character.charCodeAt(0));
   }
 
-  async function fingerprint(spki) {
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", spki));
-    return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(":");
-  }
-
-  // Контекст попадает в AES-GCM как additionalData: сервер не сможет незаметно
-  // подменить отправителя, получателя или message_id у чужого шифртекста.
-  function messageContext(messageId, senderId, recipientId) {
-    return [messageId, senderId, recipientId].join("|");
-  }
-
-  async function createSession() {
+  function requireWebCrypto() {
     if (!globalThis.crypto?.subtle) {
       throw new Error("Web Crypto недоступен. Откройте приложение на localhost или HTTPS.");
     }
+  }
 
-    const keyPair = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
-    const publicSpki = await crypto.subtle.exportKey("spki", keyPair.publicKey);
-    const publicKey = toBase64(publicSpki);
-    let aesKey = null;
+  // Закрытый ключ создается неизвлекаемым: даже код страницы не может его прочитать,
+  // а в IndexedDB он сохраняется как объект CryptoKey.
+  async function generateIdentity() {
+    requireWebCrypto();
+    const pair = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
+    const spki = await crypto.subtle.exportKey("spki", pair.publicKey);
+    return { privateKey: pair.privateKey, publicKey: toBase64(spki) };
+  }
 
-    return {
-      publicKey,
-      fingerprint: await fingerprint(publicSpki),
+  function openKeyDatabase() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
 
-      // ECDH -> HKDF-SHA-256 -> неизвлекаемый ключ AES-256-GCM.
-      async deriveFromPeer(encodedPublicKey) {
-        const publicBytes = fromBase64(encodedPublicKey);
-        const peerPublicKey = await crypto.subtle.importKey("spki", publicBytes, curve, false, []);
-        const secretBits = await crypto.subtle.deriveBits(
-          { name: "ECDH", public: peerPublicKey },
-          keyPair.privateKey,
-          256,
-        );
-        const info = encoder.encode(
-          KEY_INFO_LABEL + "|" + [publicKey, encodedPublicKey].sort().join("|"),
-        );
-        const hkdfKey = await crypto.subtle.importKey("raw", secretBits, "HKDF", false, ["deriveKey"]);
-        aesKey = await crypto.subtle.deriveKey(
-          { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info },
-          hkdfKey,
-          { name: "AES-GCM", length: 256 },
-          false,
-          ["encrypt", "decrypt"],
-        );
-        new Uint8Array(secretBits).fill(0);
-        return fingerprint(publicBytes);
-      },
+  async function runStoreRequest(mode, action) {
+    const database = await openKeyDatabase();
+    try {
+      return await new Promise((resolve, reject) => {
+        const transaction = database.transaction(STORE_NAME, mode);
+        const request = action(transaction.objectStore(STORE_NAME));
+        transaction.oncomplete = () => resolve(request.result);
+        transaction.onerror = () => reject(transaction.error);
+        transaction.onabort = () => reject(transaction.error);
+      });
+    } finally {
+      database.close();
+    }
+  }
 
-      hasKey() {
-        return aesKey !== null;
-      },
+  async function saveIdentity(userId, identity) {
+    await runStoreRequest("readwrite", (store) => store.put(identity, userId));
+  }
 
-      // Для каждого сообщения генерируется новый случайный 96-битный nonce.
-      async encrypt(text, context) {
-        if (!aesKey) throw new Error("Ключ шифрования еще не согласован.");
-        const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
-        const encrypted = await crypto.subtle.encrypt(
-          { name: "AES-GCM", iv, additionalData: encoder.encode(context) },
-          aesKey,
-          encoder.encode(text),
-        );
-        return { iv: toBase64(iv), ciphertext: toBase64(encrypted) };
-      },
+  async function loadIdentity(userId) {
+    return (await runStoreRequest("readonly", (store) => store.get(userId))) || null;
+  }
 
-      // Бросает исключение, если сообщение повреждено, подменено или ключ другой.
-      async decrypt(iv, ciphertext, context) {
-        if (!aesKey) throw new Error("Ключ шифрования еще не согласован.");
-        const decrypted = await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: fromBase64(iv), additionalData: encoder.encode(context) },
-          aesKey,
-          fromBase64(ciphertext),
-        );
-        return decoder.decode(decrypted);
-      },
 
-      clearSharedSecret() {
-        aesKey = null;
-      },
-    };
+  // ECDH -> HKDF-SHA-256 -> неизвлекаемый ключ AES-256-GCM для пары (вы, собеседник).
+  // Для копии «себе» собеседник - вы сами, ключ выводится так же.
+  async function deriveKey(privateKey, ownPublicKey, peerPublicKey) {
+    const peerKey = await crypto.subtle.importKey(
+      "spki", fromBase64(peerPublicKey), curve, false, [],
+    );
+    const secretBits = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: peerKey }, privateKey, 256,
+    );
+    const info = encoder.encode(
+      KEY_INFO_LABEL + "|" + [ownPublicKey, peerPublicKey].sort().join("|"),
+    );
+    const hkdfKey = await crypto.subtle.importKey("raw", secretBits, "HKDF", false, ["deriveKey"]);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info },
+      hkdfKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"],
+    );
+    new Uint8Array(secretBits).fill(0);
+    return aesKey;
+  }
+
+  // Контекст попадает в AES-GCM как additionalData: сервер не сможет незаметно
+  // перенести шифртекст в другой чат или подменить отправителя и получателя.
+  function messageContext(messageId, chatId, senderId, recipientId) {
+    return [messageId, chatId, senderId, recipientId].join("|");
+  }
+
+  // Для каждого сообщения генерируется новый случайный 96-битный nonce.
+  async function encrypt(aesKey, text, context) {
+    const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+    const encrypted = await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: encoder.encode(context) },
+      aesKey,
+      encoder.encode(text),
+    );
+    return { iv: toBase64(iv), ciphertext: toBase64(encrypted) };
+  }
+
+  // Бросает исключение, если сообщение повреждено, подменено или ключ другой.
+  async function decrypt(aesKey, iv, ciphertext, context) {
+    const decrypted = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: fromBase64(iv), additionalData: encoder.encode(context) },
+      aesKey,
+      fromBase64(ciphertext),
+    );
+    return decoder.decode(decrypted);
+  }
+
+  async function fingerprintHex(publicKey) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", fromBase64(publicKey)));
+    return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0").toUpperCase()).join(":");
+  }
+
+  // Набор значков из хэша одного или нескольких ключей. Порядок ключей не важен, поэтому
+  // для личного чата у обоих собеседников получается одинаковая последовательность.
+  async function emojiFingerprint(publicKeys) {
+    const data = encoder.encode("emoji-fp/v1|" + [...publicKeys].sort().join("|"));
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+    let bits = 0n;
+    for (let index = 0; index < 8; index += 1) bits = (bits << 8n) | BigInt(digest[index]);
+
+    const result = [];
+    for (let index = 0; index < EMOJI_COUNT; index += 1) {
+      result.push(EMOJI[Number((bits >> BigInt(58 - 6 * index)) & 63n)]);
+    }
+    return result;
   }
 
   async function selfTest() {
-    if (!globalThis.crypto?.subtle) {
-      throw new Error("Web Crypto недоступен. Откройте эту страницу через localhost или HTTPS.");
-    }
+    requireWebCrypto();
 
-    const alice = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
-    const bob = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
-    const aliceSpki = await crypto.subtle.exportKey("spki", alice.publicKey);
-    const bobSpki = await crypto.subtle.exportKey("spki", bob.publicKey);
-    const aliceImportedBob = await crypto.subtle.importKey("spki", bobSpki, curve, false, []);
-    const bobImportedAlice = await crypto.subtle.importKey("spki", aliceSpki, curve, false, []);
-    const aliceSecret = new Uint8Array(await crypto.subtle.deriveBits(
-      { name: "ECDH", public: aliceImportedBob }, alice.privateKey, 256,
-    ));
-    const bobSecret = new Uint8Array(await crypto.subtle.deriveBits(
-      { name: "ECDH", public: bobImportedAlice }, bob.privateKey, 256,
-    ));
-
-    const matches = aliceSecret.length === 32
-      && bobSecret.length === 32
-      && aliceSecret.every((byte, index) => byte === bobSecret[index]);
-    aliceSecret.fill(0);
-    bobSecret.fill(0);
-    if (!matches) throw new Error("Обе стороны получили разные секреты.");
+    const alice = await generateIdentity();
+    const bob = await generateIdentity();
+    const aliceKey = await deriveKey(alice.privateKey, alice.publicKey, bob.publicKey);
+    const bobKey = await deriveKey(bob.privateKey, bob.publicKey, alice.publicKey);
 
     // Проверка шифрования: сообщение расшифровывается, а подмена контекста отклоняется.
-    const first = await createSession();
-    const second = await createSession();
-    await first.deriveFromPeer(second.publicKey);
-    await second.deriveFromPeer(first.publicKey);
-    const context = messageContext("test-id", "alice", "bob");
-    const sealed = await first.encrypt("проверка шифрования", context);
-    const opened = await second.decrypt(sealed.iv, sealed.ciphertext, context);
-    if (opened !== "проверка шифрования") throw new Error("Сообщение расшифровано неверно.");
+    const context = messageContext("test-id", "chat", "alice", "bob");
+    const sealed = await encrypt(aliceKey, "проверка шифрования", context);
+    const opened = await decrypt(bobKey, sealed.iv, sealed.ciphertext, context);
+    const matches = opened === "проверка шифрования";
+    if (!matches) throw new Error("Сообщение расшифровано неверно.");
+
     let tamperRejected = false;
     try {
-      await second.decrypt(sealed.iv, sealed.ciphertext, messageContext("test-id", "alice", "eve"));
+      await decrypt(bobKey, sealed.iv, sealed.ciphertext, messageContext("test-id", "chat", "eve", "bob"));
     } catch {
       tamperRejected = true;
     }
     if (!tamperRejected) throw new Error("Подмена контекста не была отклонена.");
 
+    const pairA = (await emojiFingerprint([alice.publicKey, bob.publicKey])).join("");
+    const pairB = (await emojiFingerprint([bob.publicKey, alice.publicKey])).join("");
+    if (pairA !== pairB) throw new Error("Значки для пары ключей не совпали.");
+
     return {
       matches,
       encryptionWorks: true,
-      aliceFingerprint: await fingerprint(aliceSpki),
-      bobFingerprint: await fingerprint(bobSpki),
+      aliceFingerprint: await fingerprintHex(alice.publicKey),
+      bobFingerprint: await fingerprintHex(bob.publicKey),
     };
   }
 
-  window.MessengerCrypto = { createSession, selfTest, messageContext };
+  window.MessengerCrypto = {
+    generateIdentity,
+    saveIdentity,
+    loadIdentity,
+    deriveKey,
+    messageContext,
+    encrypt,
+    decrypt,
+    fingerprintHex,
+    emojiFingerprint,
+    selfTest,
+    EMOJI,
+  };
 })();
