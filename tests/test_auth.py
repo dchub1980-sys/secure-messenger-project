@@ -1,51 +1,73 @@
-import base64
-
 from app import auth
 
-PUBLIC_KEY = base64.b64encode(b"browser public key").decode()
+
+def test_password_is_verified_and_salted():
+    salt, digest = auth.hash_password("correct horse")
+
+    assert auth.verify_password("correct horse", salt, digest)
+    assert not auth.verify_password("wrong password", salt, digest)
+    assert "correct horse" not in digest
+
+    other_salt, other_digest = auth.hash_password("correct horse")
+    assert other_salt != salt and other_digest != digest
 
 
-def test_scrypt_hash_verifies_password_without_storing_plaintext():
-    salt, password_hash = auth.hash_password("correct horse battery staple")
-
-    assert len(salt) == 32
-    assert len(password_hash) == 64
-    assert auth.verify_password("correct horse battery staple", salt, password_hash)
-    assert not auth.verify_password("wrong password", salt, password_hash)
+def test_verify_password_survives_broken_salt():
+    assert auth.verify_password("x", "not-hex", "00" * 32) is False
 
 
-def test_login_throttle_locks_after_limit_and_can_reset():
-    throttle = auth.LoginThrottle(max_failures=2, lock_seconds=5)
-
-    throttle.register_failure("alice", now=10)
-    assert not throttle.is_locked("alice", now=10)
-    throttle.register_failure("alice", now=11)
-    assert throttle.is_locked("alice", now=15)
-    assert not throttle.is_locked("alice", now=16)
-
-    throttle.register_failure("alice", now=20)
-    throttle.reset("alice")
-    assert not throttle.is_locked("alice", now=20)
+def test_generated_user_ids_are_valid():
+    for _ in range(100):
+        assert auth.is_valid_user_id(auth.new_user_id())
 
 
 def test_user_id_normalization_and_validation():
-    assert auth.normalize_user_id("abcd-efgh-jklm") == "ABCDEFGHJKLM"
-    assert auth.is_valid_user_id("ABCDEFGHJKLM")
-    assert not auth.is_valid_user_id("ABCDEFGHIJKL")  # Содержит исключенную букву I
-    assert not auth.is_valid_user_id("short")
+    assert auth.normalize_user_id(" abcd-efgh jkmn ") == "ABCDEFGHJKMN"
     assert auth.normalize_user_id(None) == ""
+    assert not auth.is_valid_user_id("ABCDEFGHJKLO")  # буква O исключена
+    assert not auth.is_valid_user_id("ABCDEFGHJKL")  # 11 символов
+    assert not auth.is_valid_user_id("abcdefghjklm")  # без нормализации регистр неверен
 
 
-def test_public_key_password_and_text_validators():
-    assert auth.is_valid_public_key(PUBLIC_KEY)
-    assert not auth.is_valid_public_key("invalid key!")
-    assert not auth.is_valid_public_key("")
+def test_text_and_password_validation():
+    assert auth.clean_text("  Аня \t  Иванова\n", 32) == "Аня Иванова"
+    assert auth.clean_text("a\x00b", 10) == "ab"
+    assert auth.clean_text("x" * 33, 32) == ""
+    assert auth.clean_text(None, 5) == ""
 
     assert auth.is_valid_password("12345678")
-    assert auth.is_valid_password("x" * auth.MAX_PASSWORD_LENGTH)
-    assert not auth.is_valid_password("short")
-    assert not auth.is_valid_password("x" * (auth.MAX_PASSWORD_LENGTH + 1))
+    assert not auth.is_valid_password("1234567")
+    assert not auth.is_valid_password("x" * 129)
 
-    assert auth.clean_text("  Alice\n  Cooper  ", 32) == "Alice Cooper"
-    assert auth.clean_text("x" * 33, 32) == ""
-    assert auth.clean_text(None, 32) == ""
+    assert auth.is_valid_public_key("MFkwEwYHKoZIzj0C+/==")
+    assert not auth.is_valid_public_key("not base64!")
+    assert not auth.is_valid_public_key("A" * 513)
+
+
+def test_token_hash_hides_token():
+    token = auth.new_token()
+
+    assert auth.token_hash(token) != token
+    assert len(auth.token_hash(token)) == 64
+    assert auth.new_token() != token
+
+
+def test_login_throttle_locks_after_repeated_failures():
+    throttle = auth.LoginThrottle(max_failures=3, lock_seconds=60)
+
+    for _ in range(3):
+        throttle.register_failure("ALICE", now=100.0)
+
+    assert throttle.is_locked("ALICE", now=130.0)
+    assert not throttle.is_locked("ALICE", now=161.0)
+    assert not throttle.is_locked("BOB", now=130.0)
+
+
+def test_login_throttle_reset_clears_failures():
+    throttle = auth.LoginThrottle(max_failures=3, lock_seconds=60)
+    throttle.register_failure("ALICE", now=1.0)
+    throttle.register_failure("ALICE", now=1.0)
+    throttle.reset("ALICE")
+    throttle.register_failure("ALICE", now=1.0)
+
+    assert not throttle.is_locked("ALICE", now=1.0)

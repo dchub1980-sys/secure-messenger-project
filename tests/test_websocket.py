@@ -1,4 +1,6 @@
+import asyncio
 import base64
+import json
 from uuid import uuid4
 
 import pytest
@@ -14,13 +16,36 @@ IV = base64.b64encode(b"n" * 12).decode()
 CIPHERTEXT = base64.b64encode(b"encrypted test payload").decode()
 
 
-@pytest.fixture
-def client():
+@pytest.fixture(scope="module")
+def client(tmp_path_factory):
+    database.configure(f"sqlite:///{tmp_path_factory.mktemp('websocket') / 'test.db'}")
     manager.connections.clear()
+    manager.lock = asyncio.Lock()
     with TestClient(app) as test_client:
         yield test_client
     manager.connections.clear()
 
+
+@pytest.fixture(autouse=True)
+def reset_connections():
+    manager.connections.clear()
+    manager.lock = asyncio.Lock()
+    yield
+    manager.connections.clear()
+
+
+
+async def _receive_frame(websocket, timeout):
+    return await asyncio.wait_for(websocket._send_rx.receive(), timeout=timeout)
+
+
+def receive_json(websocket, timeout=15):
+    try:
+        message = websocket.portal.call(_receive_frame, websocket, timeout)
+    except TimeoutError as error:
+        raise AssertionError(f"Timed out waiting for a WebSocket event after {timeout}s") from error
+    websocket._raise_on_close(message)
+    return json.loads(message["text"])
 
 def register(client, user_id, nickname):
     response = client.post("/api/register", json={
@@ -45,7 +70,7 @@ def create_direct_chat(client, alice, bob):
 
 def authenticate(websocket, token):
     websocket.send_json({"type": "auth", "token": token})
-    ready = websocket.receive_json()
+    ready = receive_json(websocket)
     assert ready["type"] == "ready"
     return ready
 
@@ -88,14 +113,14 @@ def test_send_stored_ack_and_duplicate_message_id_is_idempotent(client):
             authenticate(alice_socket, alice["token"])
             alice_socket.send_json(message)
 
-            stored = alice_socket.receive_json()
-            received = bob_socket.receive_json()
+            stored = receive_json(alice_socket)
+            received = receive_json(bob_socket)
             assert stored == {"type": "stored", "message_id": message["message_id"]}
             assert received["type"] == "message"
             assert received["message_id"] == message["message_id"]
 
             bob_socket.send_json({"type": "ack", "message_id": message["message_id"]})
-            ack = alice_socket.receive_json()
+            ack = receive_json(alice_socket)
             assert ack == {
                 "type": "ack",
                 "message_id": message["message_id"],
@@ -104,8 +129,8 @@ def test_send_stored_ack_and_duplicate_message_id_is_idempotent(client):
 
             # Повтор получает подтверждение, но не создает и не выдает копию заново.
             alice_socket.send_json(message)
-            assert alice_socket.receive_json()["type"] == "stored"
-            assert alice_socket.receive_json() == ack
+            assert receive_json(alice_socket)["type"] == "stored"
+            assert receive_json(alice_socket) == ack
 
     assert len(database.get_history(recipient_id=BOB_ID)) == 1
     assert len(database.get_history(recipient_id=ALICE_ID)) == 1
@@ -121,30 +146,32 @@ def test_undelivered_message_arrives_after_recipient_reconnects(client):
         # Боб отключен, сообщение сохраняется на сервере.
         message = make_message(chat["chat_id"])
         alice_socket.send_json(message)
-        assert alice_socket.receive_json() == {
+        assert receive_json(alice_socket) == {
             "type": "stored",
             "message_id": message["message_id"],
         }
 
         with client.websocket_connect("/ws") as reconnected_bob:
             authenticate(reconnected_bob, bob["token"])
-            received = reconnected_bob.receive_json()
+            received = receive_json(reconnected_bob)
             assert received["type"] == "message"
             assert received["message_id"] == message["message_id"]
             reconnected_bob.send_json({"type": "ack", "message_id": message["message_id"]})
 
-        assert alice_socket.receive_json() == {
-            "type": "ack",
-            "message_id": message["message_id"],
-            "user_id": BOB_ID,
-        }
+            # Ответ ждем до выхода из блока: TestClient при выходе отменяет задачу
+            # обработчика на сервере, и непрочитанный ack был бы потерян.
+            assert receive_json(alice_socket) == {
+                "type": "ack",
+                "message_id": message["message_id"],
+                "user_id": BOB_ID,
+            }
 
 
 def test_invalid_websocket_token_closes_with_4401(client):
     with pytest.raises(WebSocketDisconnect) as closed:
         with client.websocket_connect("/ws") as websocket:
             websocket.send_json({"type": "auth", "token": "invalid-token"})
-            websocket.receive_json()
+            receive_json(websocket)
 
     assert closed.value.code == 4401
 
@@ -156,11 +183,11 @@ def test_malformed_json_returns_error_and_connection_continues(client):
     with client.websocket_connect("/ws") as websocket:
         authenticate(websocket, alice["token"])
         websocket.send_text("{malformed json")
-        error = websocket.receive_json()
+        error = receive_json(websocket)
         assert error["type"] == "error"
 
         websocket.send_json(message)
-        assert websocket.receive_json() == {
+        assert receive_json(websocket) == {
             "type": "stored",
             "message_id": message["message_id"],
         }
@@ -175,7 +202,7 @@ def test_baseline_auth_skips_server_history_delivery(client, monkeypatch):
     with client.websocket_connect("/ws") as alice_socket:
         authenticate(alice_socket, alice["token"])
         alice_socket.send_json(message)
-        assert alice_socket.receive_json()["type"] == "stored"
+        assert receive_json(alice_socket)["type"] == "stored"
 
         async def unexpected_history(*args, **kwargs):
             raise AssertionError("deliver_history must be disabled in baseline mode")
@@ -183,6 +210,6 @@ def test_baseline_auth_skips_server_history_delivery(client, monkeypatch):
         monkeypatch.setattr(manager, "deliver_history", unexpected_history)
         with client.websocket_connect("/ws") as bob_socket:
             bob_socket.send_json({"type": "auth", "token": bob["token"], "baseline": True})
-            assert bob_socket.receive_json()["type"] == "ready"
+            assert receive_json(bob_socket)["type"] == "ready"
 
         assert len(database.get_history(recipient_id=BOB_ID, only_undelivered=True)) == 1

@@ -1,9 +1,0 @@
-.venv/
-__pycache__/
-*.pyc
-.pytest_cache/
-.env
-*.db
-.idea/
-.vscode/
-messenger.db
