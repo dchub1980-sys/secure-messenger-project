@@ -1,18 +1,51 @@
 <!doctype html>
 <html lang="ru">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Проверка ECDH</title>
-    <script src="/static/js/crypto.js" defer></script>
-    <script src="/static/js/crypto-self-test.js?v=3" defer></script>
-  </head>
-  <body>
-    <main>
-      <h1>Проверка ECDH P-256</h1>
-      <p id="result" role="status">Выполняется проверка…</p>
-      <p id="details"></p>
-      <p>Проверка создаёт две временные пары ключей в браузере, обменивает только открытые ключи и сравнивает полученные секреты.</p>
-    </main>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Тесты криптографии мессенджера</title>
+  <script src="/static/js/crypto.js" defer></script>
+  <script src="/static/js/crypto-self-test.js?v=4" defer></script>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #172033; background: #f4f6fb; }
+    body { margin: 0; padding: 24px; }
+    main { max-width: 1180px; margin: 0 auto; }
+    h1 { margin: 0 0 8px; }
+    #summary { color: #48556b; }
+    .table-wrap { overflow-x: auto; background: white; border: 1px solid #d9deea; border-radius: 12px; }
+    table { width: 100%; border-collapse: collapse; min-width: 800px; }
+    th, td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid #e8ebf2; }
+    th { background: #edf1f8; font-size: 13px; }
+    tr:last-child td { border-bottom: 0; }
+    td:first-child { width: 52px; font-weight: 700; }
+    .status { white-space: nowrap; font-weight: 700; }
+    .pending { color: #737d90; }
+    .pass { color: #087443; }
+    .fail { color: #b42318; }
+    #substitution-warning { margin: 16px 0; padding: 14px 16px; border: 2px solid #d92d20; border-radius: 8px; color: #8f1d16; background: #fff1f0; font-weight: 800; }
+    #substitution-warning[hidden] { display: none; }
+    details { margin-top: 16px; }
+    code { overflow-wrap: anywhere; }
+    .note { margin-top: 18px; color: #5b6578; font-size: 14px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Проверка криптографических механизмов</h1>
+  <p id="summary" role="status" aria-live="polite">Выполняются проверки C1–C10…</p>
+  <div id="substitution-warning" role="alert" hidden></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>№</th><th>Проверка</th><th>Метод</th><th>Фактический результат</th><th>Статус</th></tr></thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+  <details>
+    <summary>Опорный SPKI для независимой проверки SHA-256</summary>
+    <p>Передайте те же байты в Python-скрипт с hashlib.sha256:</p>
+    <code id="reference-spki"></code>
+  </details>
+  <p class="note">Страница проверяет использование Web Crypto в этом браузере. Она не доказывает стойкость AES и не заменяет сертификацию криптографической реализации.</p>
+</main>
+</body>
 </html>
