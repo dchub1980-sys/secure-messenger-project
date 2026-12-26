@@ -992,6 +992,7 @@ function handleServerEvent(event) {
     case "chat":
       upsertChat(event.chat);
       renderChatList();
+      if (event.chat.chat_id === activeChatId) void renderKeyPanel();
       break;
     case "error": {
       const chat = activeChat();

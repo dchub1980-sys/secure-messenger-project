@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -17,6 +17,15 @@ STATIC_DIR = APP_DIR / "static"
 
 WS_AUTH_TIMEOUT_SECONDS = 10
 
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -31,6 +40,16 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 manager = ConnectionManager()
 login_throttle = auth.LoginThrottle()
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.update(SECURITY_HEADERS)
+   
+    if request.url.scheme == "https" and request.url.hostname not in ("localhost", "127.0.0.1"):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
 
 
 @app.get("/", include_in_schema=False)
@@ -145,6 +164,9 @@ async def login(body: LoginBody) -> dict:
     # Устройство, с которого вошли, становится владельцем ключа аккаунта
     key_changed = await asyncio.to_thread(database.set_public_key, user_id, body.public_key)
     user = await asyncio.to_thread(database.get_user, user_id)
+    if key_changed:
+        for chat in await asyncio.to_thread(database.chats_of, user_id):
+            await manager.notify_chat(chat, skip_user=user_id)
     token = await _open_session(user_id)
     return {"token": token, "user": user, "key_changed": key_changed}
 
